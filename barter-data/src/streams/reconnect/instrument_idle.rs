@@ -11,7 +11,34 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use barter_instrument::exchange::ExchangeId;
+use std::{collections::BTreeMap, sync::Mutex};
 use tokio::time::{Instant, Sleep};
+
+/// Key of one per-instrument idle-reset count: (exchange, stream kind, instrument key as `{:?}`).
+pub type InstrumentIdleKey = (ExchangeId, Option<&'static str>, String);
+
+/// Process-wide count of per-instrument deadline expiries, so a monitor can see WHICH
+/// instrument forced each group reconnect (the [`ReconnectNotice`] names only the group).
+static INSTRUMENT_IDLE_RESETS: Mutex<BTreeMap<InstrumentIdleKey, u64>> = Mutex::new(BTreeMap::new());
+
+/// Snapshot of every per-instrument idle reset counted so far in this process.
+pub fn instrument_idle_resets() -> Vec<(InstrumentIdleKey, u64)> {
+    INSTRUMENT_IDLE_RESETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(key, count)| (key.clone(), *count))
+        .collect()
+}
+
+fn count_reset(key: InstrumentIdleKey) {
+    *INSTRUMENT_IDLE_RESETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key)
+        .or_default() += 1;
+}
 
 pub(super) struct InstrumentIdle<St, Key> {
     stream: Option<Pin<Box<St>>>,
@@ -73,6 +100,11 @@ where
                 .find(|(_, deadline)| *deadline <= Instant::now());
             tracing::warn!(stream_key = ?this.key, instrument = ?expired.map(|(key, _)| key), idle_secs = this.idle.as_secs(),
                 "instrument application-data deadline reached — ending group to force reconnect");
+            count_reset((
+                this.key.exchange,
+                this.key.kind,
+                expired.map_or_else(|| String::from("?"), |(key, _)| format!("{key:?}")),
+            ));
             this.stream.take();
             if let Some(notify) = &this.notify {
                 notify(ReconnectNotice {

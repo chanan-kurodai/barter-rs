@@ -797,6 +797,36 @@ mod instrument_recovery_tests {
             ReconnectPhase::IdleResetAttempted { idle_secs: 10 }
         );
     }
+    /// The expiring instrument (not the live sibling) is counted, under its own stream key.
+    #[tokio::test(start_paused = true)]
+    async fn expiry_is_counted_for_the_silent_instrument_only() {
+        fn count(instrument: &str) -> u64 {
+            crate::streams::reconnect::instrument_idle_resets()
+                .into_iter()
+                .find(|((exchange, kind, key), _)| {
+                    *exchange == ExchangeId::BinanceTh && *kind == Some("l2") && key == instrument
+                })
+                .map_or(0, |(_, count)| count)
+        }
+        let before = (count("41"), count("42"));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let key = StreamKey::new("market_stream", ExchangeId::BinanceTh, Some("l2"));
+        let guarded = futures::stream::iter(vec![UnboundedReceiverStream::new(rx)])
+            .with_instrument_idle_timeout_notify(Some(Duration::from_secs(10)), vec![41, 42], key, None)
+            .flatten();
+        futures::pin_mut!(guarded);
+        assert!(futures::poll!(guarded.next()).is_pending());
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tx.send(event(41)).unwrap();
+            assert_eq!(guarded.next().await.unwrap().unwrap().instrument, 41);
+        }
+        assert_eq!((count("41"), count("42")), before, "no expiry yet");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(guarded.next().await.is_none());
+        assert_eq!((count("41"), count("42")), (before.0, before.1 + 1));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn each_instrument_rearms_only_its_own_deadline() {
         let (tx, rx) = mpsc::unbounded_channel();

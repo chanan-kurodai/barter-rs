@@ -32,8 +32,28 @@ pub const STREAM_RECONNECTION_POLICY: ReconnectionBackoffPolicy = ReconnectionBa
 /// organic gap)) = max(300, ceil(3 x 325.2s)) = 976. The merged-connection gap
 /// remains the legacy measurement. Bitkub now applies the same duration to each
 /// instrument independently; this is a recovery policy, not a measured bound on
-/// each instrument's natural silence. Other venues retain the merged timer.
+/// each instrument's natural silence. BinanceTh `l2` does the same (see
+/// [`per_instrument_idle`]); other streams retain the merged timer.
 pub const BOOK_IDLE_MAX_SECS: u64 = 976;
+
+/// Does this (exchange, kind) stream apply its idle bound to EACH subscribed instrument
+/// (every instrument must deliver its own decoded event within the bound) instead of to
+/// the merged stream (any instrument's item re-arms one shared timer)?
+///
+/// * Bitkub: every kind (stalled-instrument recovery, 2026-10-01).
+/// * BinanceTh `l2` (2026-10-22): BTCTHB and USDTTHB book_l2 froze for ~18.7 h while ETHTHB
+///   and BTCUSDT kept the shared Exchange-platform socket's merged timer alive. The bound is
+///   the same [`BOOK_IDLE_MAX_SECS`]; a fresh guard re-arms every deadline at each new
+///   connection, so a group still resets at most once per bound (the merged timer's rate).
+///   Measured per-instrument organic maxima 2026-10-04/05/09 (both collectors): USDTTHB
+///   180.2 s, ETHTHB 199.5 s, BTCTHB 54.5 s, BTCUSDT 0.8 s, i.e. >= 4.9x headroom.
+pub fn per_instrument_idle(exchange: ExchangeId, kind: &str) -> bool {
+    match exchange {
+        ExchangeId::Bitkub => true,
+        ExchangeId::BinanceTh => matches!(kind, "l2" | "OrderBooksL2"),
+        _ => false,
+    }
+}
 
 /// Idle bound keyed by subscription kind. Books must never be silent for
 /// minutes; trades are legitimately sparse on thin venues (and some venues
@@ -194,6 +214,9 @@ where
         "MarketStream with auto reconnect initialising"
     );
 
+    let per_instrument = subscriptions
+        .first()
+        .is_some_and(|sub| per_instrument_idle(exchange, sub.kind.as_str()));
     let instrument_keys = subscriptions.iter().map(|sub| sub.instrument.key().clone()).collect();
     let streams = init_reconnecting_stream(move || {
         let subscriptions = subscriptions.clone();
@@ -203,7 +226,7 @@ where
     })
     .await?
     .with_reconnect_backoff_notify(policy, stream_key, notify.clone());
-    let streams = if exchange == ExchangeId::Bitkub {
+    let streams = if per_instrument {
         futures::future::Either::Left(streams.with_instrument_idle_timeout_notify(idle_max, instrument_keys, stream_key, notify)
             .with_termination_on_error(|error| error.is_terminal(), stream_key).with_reconnection_events(exchange))
     } else {
@@ -245,6 +268,19 @@ mod idle_timeout_tests {
         book::{OrderBooksL1, OrderBooksL2},
         trade::PublicTrades,
     };
+
+    #[test]
+    fn per_instrument_idle_is_bitkub_and_binanceth_l2_only() {
+        for kind in ["l1", "l2", "public_trades"] {
+            assert!(per_instrument_idle(ExchangeId::Bitkub, kind), "bitkub {kind}");
+        }
+        assert!(per_instrument_idle(ExchangeId::BinanceTh, OrderBooksL2.as_str()));
+        assert!(per_instrument_idle(ExchangeId::BinanceTh, "OrderBooksL2"));
+        assert!(!per_instrument_idle(ExchangeId::BinanceTh, OrderBooksL1.as_str()));
+        assert!(!per_instrument_idle(ExchangeId::BinanceTh, PublicTrades.as_str()));
+        assert!(!per_instrument_idle(ExchangeId::BinanceSpot, OrderBooksL2.as_str()));
+        assert!(!per_instrument_idle(ExchangeId::Orbix, OrderBooksL2.as_str()));
+    }
 
     #[test]
     fn kind_mapping_pinned() {
